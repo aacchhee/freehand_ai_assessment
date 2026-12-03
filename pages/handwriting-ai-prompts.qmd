@@ -297,5 +297,8 @@ For each student answer:
 
 Each user enters the address, key and model under the gear ⚙. The model **must
 be able to read images**, and the provider must allow calls straight from the
-browser. Without a key, you can use the mode that copies the prompt: the page
-then shows the prompt and the image, which you paste into an AI chat.
+browser. Claude works too: choose "Claude (Anthropic)" with ▾ in the address
+field, enter an API key from the Claude Console (platform.claude.com, billed per
+request) and pick a model with "Fetch models". Without a key, you can use the mode
+that copies the prompt: the page then shows the prompt and the image, which you
+paste into an AI chat.
