@@ -55,7 +55,10 @@ a static build, run `quarto render`; the site is written to `_site/`.
 
 To use the AI feedback, open the gear ⚙ next to a Feedback button and enter an
 OpenAI-compatible API address, your own API key and a model that can read
-images. Keys are stored only in the browser, never in the repository.
+images. Claude works directly too: choose "Claude (Anthropic)" with ▾ in the
+address field, enter an API key from the Claude Console (platform.claude.com)
+and pick a model with "Fetch models". Keys are stored only in the browser, never
+in the repository.
 
 ## Publishing
 

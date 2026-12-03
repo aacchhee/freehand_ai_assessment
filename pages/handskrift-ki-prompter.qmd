@@ -265,5 +265,7 @@ For hver besvarelse:
 
 Hver bruker legger inn adresse, nøkkel og modell under tannhjulet ⚙. Modellen
 **må kunne lese bilder**, og leverandøren må tillate kall direkte fra nettleseren.
-Uten nøkkel kan du bruke modusen for å kopiere instruksjonen: siden viser da
+Claude fungerer også: velg «Claude (Anthropic)» med ▾ i adressefeltet, legg inn en
+API-nøkkel fra Claude Console (platform.claude.com, betales per forespørsel) og
+velg en modell med «Hent modeller». Uten nøkkel kan du bruke modusen for å kopiere instruksjonen: siden viser da
 instruksjonen og bildet, som du limer inn i en KI-chat.
