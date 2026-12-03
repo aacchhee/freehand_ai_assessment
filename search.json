@@ -226,7 +226,7 @@
     "href": "pages/handwriting-ai-prompts.html#provider-and-model",
     "title": "Playing with the prompts",
     "section": "Provider and model",
-    "text": "Provider and model\nEach user enters the address, key and model under the gear ⚙. The model must be able to read images, and the provider must allow calls straight from the browser. Without a key, you can use the mode that copies the prompt: the page then shows the prompt and the image, which you paste into an AI chat.",
+    "text": "Provider and model\nEach user enters the address, key and model under the gear ⚙. The model must be able to read images, and the provider must allow calls straight from the browser. Claude works too: choose “Claude (Anthropic)” with ▾ in the address field, enter an API key from the Claude Console (platform.claude.com, billed per request) and pick a model with “Fetch models”. Without a key, you can use the mode that copies the prompt: the page then shows the prompt and the image, which you paste into an AI chat.",
     "crumbs": [
       "Playing with the prompts"
     ]
@@ -346,7 +346,7 @@
     "href": "pages/handskrift-ki-prompter.html#leverandør-og-modell",
     "title": "Spill med promptene",
     "section": "Leverandør og modell",
-    "text": "Leverandør og modell\nHver bruker legger inn adresse, nøkkel og modell under tannhjulet ⚙. Modellen må kunne lese bilder, og leverandøren må tillate kall direkte fra nettleseren. Uten nøkkel kan du bruke modusen for å kopiere instruksjonen: siden viser da instruksjonen og bildet, som du limer inn i en KI-chat.",
+    "text": "Leverandør og modell\nHver bruker legger inn adresse, nøkkel og modell under tannhjulet ⚙. Modellen må kunne lese bilder, og leverandøren må tillate kall direkte fra nettleseren. Claude fungerer også: velg «Claude (Anthropic)» med ▾ i adressefeltet, legg inn en API-nøkkel fra Claude Console (platform.claude.com, betales per forespørsel) og velg en modell med «Hent modeller». Uten nøkkel kan du bruke modusen for å kopiere instruksjonen: siden viser da instruksjonen og bildet, som du limer inn i en KI-chat.",
     "crumbs": [
       "Bokmål",
       "Spill med promptene"
