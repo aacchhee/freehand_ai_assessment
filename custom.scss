@@ -1,0 +1,6 @@
+/*-- scss:defaults --*/
+
+// Cosmo's primary (#2780e3) gives white button text a 3.97:1 contrast ratio.
+// This slightly darker blue reaches 4.98:1 (WCAG AA needs 4.5:1) for button
+// text and for links on white, and keeps cosmo's look.
+$primary: #1a6fcf;
