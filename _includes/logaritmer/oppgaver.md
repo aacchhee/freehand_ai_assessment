@@ -22,11 +22,13 @@ $$\frac{a\cdot\ln b-\ln b^2}{(a-2)\cdot\ln\sqrt{b}}$$
 #|   def check(response, symbols):
 #|       a, b = symbols["a"], symbols["b"]
 #|       f = response["expressions"][0]
-#|       points = [(3, 5), (Rational(1, 2), 7), (5, Rational(3, 10)), (-Rational(3, 2), Rational(5, 2)), (7, 11)]
+#|       # Exact equivalence with 2 for b > 0: the difference must be exactly zero,
+#|       # not just zero at sample points.
+#|       pa, pb = Dummy("a"), Dummy("b", positive=True)
 #|       try:
-#|           equal = f.free_symbols <= {a, b} and all(
-#|               abs(N(f.subs({a: p, b: q}) - 2)) < 1e-9 for p, q in points)
-#|       except (TypeError, ValueError, ZeroDivisionError):
+#|           difference = expand_log((f - 2).subs({a: pa, b: pb}), force=True)
+#|           equal = f.free_symbols <= {a, b} and (cancel(difference) == 0 or simplify(difference) == 0)
+#|       except (TypeError, ValueError, ZeroDivisionError, NotImplementedError):
 #|           equal = False
 #|       if not equal:
 #|           return {"score": 0, "feedback": T["wrong"]}
@@ -71,11 +73,13 @@ $$g(x)=\frac{1}{2}\ln\left(2x^2-2x^4\right)$$
 #|       from sympy import degree, gcd
 #|       x = symbols["x"]
 #|       f = response["expressions"][0]
-#|       points = [Rational(1, 3), -Rational(1, 2), Rational(7, 10), -Rational(9, 10), Rational(1, 5)]
 #|       def same(g):
+#|           # Exact equivalence: the difference must be exactly zero. cancel decides
+#|           # rational functions; simplify is the fallback for other expressions.
 #|           try:
-#|               return f.free_symbols <= {x} and all(abs(N((f - g).subs(x, p))) < 1e-9 for p in points)
-#|           except (TypeError, ValueError, ZeroDivisionError):
+#|               difference = f - g
+#|               return f.free_symbols <= {x} and (cancel(difference) == 0 or simplify(difference) == 0)
+#|           except (TypeError, ValueError, ZeroDivisionError, NotImplementedError):
 #|               return False
 #|       u = 2*x**2 - 2*x**4
 #|       target = (1 - 2*x**2)/(x - x**3)
@@ -134,13 +138,21 @@ gjennom punktet $\left(e,h(e)\right)$. Oppgi svaret med eksakte verdier.
 #|       f = response["expressions"][0].subs(Symbol("e"), E)
 #|       if not f.free_symbols <= {x}:
 #|           return {"score": 0, "feedback": T["symbols"]}
+#|       def zero(value):
+#|           return value == 0 or simplify(value) == 0
 #|       try:
-#|           if diff(f, x, 2) != 0:
+#|           if not zero(diff(f, x, 2)):
 #|               return {"score": 0, "feedback": T["line"]}
-#|           slope, through = N(diff(f, x)), N(f.subs(x, E) - E)
-#|       except (TypeError, ValueError):
+#|           if f.has(Float):
+#|               # A decimal answer is compared with a tolerance.
+#|               slope_ok = abs(N(diff(f, x)) - 2) < 1e-6
+#|               through_ok = abs(N(f.subs(x, E) - E)) < 1e-6
+#|           else:
+#|               # An exact answer must have exactly the slope 2 and the value e at x = e.
+#|               slope_ok = zero(diff(f, x) - 2)
+#|               through_ok = zero(f.subs(x, E) - E)
+#|       except (TypeError, ValueError, NotImplementedError):
 #|           return {"score": 0, "feedback": T["wrong"]}
-#|       slope_ok, through_ok = abs(slope - 2) < 1e-6, abs(through) < 1e-6
 #|       if slope_ok and through_ok:
 #|           if f.has(Float):
 #|               return {"score": 0.5, "feedback": T["exact"]}

@@ -11,3 +11,8 @@ def test(check, symbols):
     # Wrong answers from the real student set.
     for f in (Rational(5, 2)*log(b), -a/(a/2 - 1), (2*a - 4)/a, 2*log(a) + log(b), a*log(b), Integer(1)):
         assert score(f) == 0
+    # Agrees with the original at sample points only: must score 0.
+    bump = Integer(1)
+    for p in (3, Rational(1, 2), 5, -Rational(3, 2), 7, 4, Rational(9, 4)):
+        bump *= a - p
+    assert score(2 + bump) == 0

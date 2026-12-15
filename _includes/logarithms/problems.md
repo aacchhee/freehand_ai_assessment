@@ -19,23 +19,16 @@
 #|   def check(response, symbols):
 #|       a, b = symbols["a"], symbols["b"]
 #|       given, f = response["variables"]["expr"], response["expressions"][0]
-#|       # Compare where the given expression is defined (b > 0 and real values).
-#|       points = [(3, 5), (Rational(1, 2), 7), (5, Rational(3, 10)), (-Rational(3, 2), Rational(5, 2)),
-#|                 (7, 11), (4, Rational(1, 3)), (Rational(9, 4), 2)]
-#|       compared = 0
-#|       try:
-#|           if not f.free_symbols <= {a, b}:
-#|               return {"score": 0, "feedback": T["wrong"]}
-#|           for p, q in points:
-#|               want = N(given.subs({a: p, b: q}))
-#|               if not (want.is_real and want.is_finite):
-#|                   continue
-#|               compared += 1
-#|               if abs(N(f.subs({a: p, b: q})) - want) > 1e-9 * max(1, abs(want)):
-#|                   return {"score": 0, "feedback": T["wrong"]}
-#|       except (TypeError, ValueError, ZeroDivisionError):
+#|       if not f.free_symbols <= {a, b}:
 #|           return {"score": 0, "feedback": T["wrong"]}
-#|       if compared < 3:
+#|       # Exact equivalence for b > 0 (a is any real number): the difference of the
+#|       # two expressions must be exactly zero, not just zero at sample points.
+#|       pa, pb = Dummy("a"), Dummy("b", positive=True)
+#|       try:
+#|           difference = expand_log((f - given).subs({a: pa, b: pb}), force=True)
+#|           if not (cancel(difference) == 0 or simplify(difference) == 0):
+#|               return {"score": 0, "feedback": T["wrong"]}
+#|       except (TypeError, ValueError, ZeroDivisionError, NotImplementedError):
 #|           return {"score": 0, "feedback": T["wrong"]}
 #|       # As simple as SymPy gets it with the logarithm rules for a, b > 0, in the
 #|       # expanded (ln a + 2 ln b) or the combined (ln(a b^2)) form.
@@ -56,6 +49,13 @@
 #|   - name: a power taken out of the wrong logarithm
 #|     answers: [raw("5/2*ln(b)")]
 #|     expect: wrong
+#|   - name: equal to the expression only at sample points
+#|     answers: [raw("2+(a-3)*(a-1/2)*(a-5)*(a+3/2)*(a-7)*(a-4)*(a-9/4)")]
+#|     expect: wrong
+#|   - name: equal in the logarithm rules, as a quotient of logarithms
+#|     answers: [raw("ln(b^2)/ln(b)")]
+#|     expect: partial
+#|     score: 0.5
 
 Write as simply as possible:
 
@@ -96,20 +96,13 @@ Simplified expression: __[2]
 #|       g, f = response["variables"]["g"], response["expressions"][0]
 #|       target = diff(g, x)
 #|       def equal(h, k):
-#|           # Compare at points where k is defined and real (at least three).
-#|           compared = 0
+#|           # Exact equivalence: the difference must be exactly zero. cancel decides
+#|           # rational functions; simplify is the fallback for other expressions.
 #|           try:
-#|               for p in (Rational(1, 3), -Rational(1, 2), Rational(7, 10), -Rational(9, 10), Rational(1, 5),
-#|                         2, 3, -2, Rational(5, 2), 7):
-#|                   want = N(k.subs(x, p))
-#|                   if not (want.is_real and want.is_finite):
-#|                       continue
-#|                   compared += 1
-#|                   if abs(N(h.subs(x, p)) - want) > 1e-9 * max(1, abs(want)):
-#|                       return False
-#|           except (TypeError, ValueError, ZeroDivisionError):
+#|               difference = h - k
+#|               return cancel(difference) == 0 or simplify(difference) == 0
+#|           except (TypeError, ValueError, ZeroDivisionError, NotImplementedError):
 #|               return False
-#|           return compared >= 3
 #|       if not f.free_symbols <= {x}:
 #|           return {"score": 0, "feedback": T["wrong"]}
 #|       if equal(f, target):
@@ -146,6 +139,12 @@ Simplified expression: __[2]
 #|     score: 0.5
 #|   - name: inner derivative missing
 #|     answers: [raw("1/(4x^2-4x^4)")]
+#|     expect: wrong
+#|   - name: equal to the derivative only at sample points, as a sum
+#|     answers: [raw("(1-2x^2)/(x-x^3)+(x-1/3)*(x+1/2)*(x-7/10)*(x+9/10)*(x-1/5)*(x-2)*(x-3)*(x+2)*(x-5/2)*(x-7)")]
+#|     expect: wrong
+#|   - name: equal to the derivative only at sample points, as one fraction
+#|     answers: [raw("(6000*x**13 - 74000*x**12 + 228480*x**11 + 163836*x**10 - 1552099*x**9 + 992250*x**8 + 2486091*x**7 - 2159392*x**6 - 1296561*x**5 + 1267650*x**4 + 101629*x**3 - 178344*x**2 + 26460*x - 6000)/(6000*x**3 - 6000*x)")]
 #|     expect: wrong
 
 Differentiate the function and simplify the answer as far as possible.
@@ -188,13 +187,21 @@ $g'(x)=$ __[(1-2*x^2)/(x-x^3)]
 #|       f = response["expressions"][0].subs(symbols["e"], E)
 #|       if not f.free_symbols <= {x}:
 #|           return {"score": 0, "feedback": T["symbols"]}
+#|       def zero(value):
+#|           return value == 0 or simplify(value) == 0
 #|       try:
-#|           if diff(f, x, 2) != 0:
+#|           if not zero(diff(f, x, 2)):
 #|               return {"score": 0, "feedback": T["line"]}
-#|           slope, point = N(diff(h, x).subs(x, x0)), N(h.subs(x, x0))
-#|           slope_ok = abs(N(diff(f, x)) - slope) < 1e-6 * max(1, abs(slope))
-#|           through_ok = abs(N(f.subs(x, x0)) - point) < 1e-6 * max(1, abs(point))
-#|       except (TypeError, ValueError):
+#|           slope, point = diff(h, x).subs(x, x0), h.subs(x, x0)
+#|           if f.has(Float):
+#|               # A decimal answer is compared with a tolerance.
+#|               slope_ok = abs(N(diff(f, x)) - N(slope)) < 1e-6 * max(1, abs(N(slope)))
+#|               through_ok = abs(N(f.subs(x, x0)) - N(point)) < 1e-6 * max(1, abs(N(point)))
+#|           else:
+#|               # An exact answer must have exactly the slope and the value of the tangent.
+#|               slope_ok = zero(diff(f, x) - slope)
+#|               through_ok = zero(f.subs(x, x0) - point)
+#|       except (TypeError, ValueError, NotImplementedError):
 #|           return {"score": 0, "feedback": T["wrong"]}
 #|       if slope_ok and through_ok:
 #|           if f.has(Float):
@@ -216,6 +223,15 @@ $g'(x)=$ __[(1-2*x^2)/(x-x^3)]
 #|   - name: sign error in the product rule
 #|     answers: [raw("e")]
 #|     expect: wrong
+#|   - name: intercept off by 1/10000000
+#|     answers: [raw("2x-e+1/10000000")]
+#|     expect: wrong
+#|   - name: slope off by 1/10000000
+#|     answers: [raw("(2+1/10000000)*(x-e)+e")]
+#|     expect: wrong
+#|   - name: exact tangent written through the point
+#|     answers: [raw("2*(x-e)+e")]
+#|     expect: correct
 
 Find the equation of the tangent to the function
 
