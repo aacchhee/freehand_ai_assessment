@@ -274,7 +274,9 @@ async function init(cfg) {
   if (timing.installCeiling !== undefined) INSTALL_CEILING = timing.installCeiling;
   // Translated status texts come along from the main thread
   const msg = config.messages || {};
-  const mod = await import(config.indexURL + "pyodide.mjs");
+  // Each worker evaluates its own pair of modules. The pinned loader
+  // uses the existing factory when pyodide.asm.js has already run.
+  const mod = config.shareFiles ? await distributionModules() : await import(config.indexURL + "pyodide.mjs");
 
   postStatus(msg.loading || "Loading Python (Pyodide) ...");
   pyodide = await mod.loadPyodide({
@@ -290,6 +292,9 @@ async function init(cfg) {
       emitOutput(text, 'stderr');
     }
   });
+  // The core files worked. A later package or lesson error must not
+  // invalidate them, even if another interpreter is still starting.
+  if (config.shareFiles) self.postMessage({type: "distributionReady"});
   quietPackageLoading(pyodide);
   // The stop probe (see interruptBuffer); an isolated page adds its shared
   // buffer through setInterrupt.
@@ -345,7 +350,46 @@ async function init(cfg) {
   await rawRunPythonAsync([
     'import sys as _ctm_sys, types as _ctm_types',
     '_ctm_executor = _ctm_types.ModuleType("_ctm_executor")',
-    'exec("from pyodide.code import eval_code_async\\nasync def run(code, namespace):\\n    try:\\n        return await eval_code_async(code, namespace)\\n    except KeyboardInterrupt:\\n        raise RuntimeError(\\\"Python operation interrupted\\\") from None\\n    except Exception:\\n        raise\\n    except BaseException as error:\\n        raise RuntimeError(str(error)) from None", _ctm_executor.__dict__)',
+    'exec(' + JSON.stringify([
+      'from pyodide.code import eval_code_async',
+      'import asyncio',
+      'async def run(code, namespace, notebook=False):',
+      '    run.interrupted = False',
+      '    run.active = asyncio.current_task()',
+      // WebLoop has no registry for pending timer handles. Track callbacks
+      // only during a notebook cell, restoring the original loop on exit.
+      '    handles = set()',
+      '    if notebook:',
+      '        loop = asyncio.get_running_loop()',
+      '        later = loop.call_later',
+      '        original = vars(loop).get("call_later")',
+      '        def schedule(delay, callback, *args, **kw):',
+      '            def invoke(*values):',
+      '                handles.discard(handle)',
+      '                return callback(*values)',
+      '            handle = later(delay, invoke, *args, **kw)',
+      '            handles.add(handle)',
+      '            return handle',
+      '        loop.call_later = schedule',
+      '    try:',
+      '        return await eval_code_async(code, namespace)',
+      '    except (KeyboardInterrupt, asyncio.CancelledError):',
+      '        current = asyncio.current_task()',
+      '        run.interrupted = (not any(t is not current for t in asyncio.all_tasks())',
+      '                           and all(h.cancelled() for h in handles))',
+      '        raise RuntimeError("Python operation interrupted") from None',
+      '    except Exception:',
+      '        raise',
+      '    except BaseException as error:',
+      '        raise RuntimeError(str(error)) from None',
+      '    finally:',
+      '        run.active = None',
+      '        if notebook:',
+      '            if original is None:',
+      '                del loop.call_later',
+      '            else:',
+      '                loop.call_later = original'
+    ].join('\n')) + ', _ctm_executor.__dict__)',
     '_ctm_sys.modules["_ctm_executor"] = _ctm_executor',
     'del _ctm_sys, _ctm_types, _ctm_executor'
   ].join('\n'));
@@ -353,9 +397,15 @@ async function init(cfg) {
   const borrowedExecutor = executorModule.run;
   const execute = borrowedExecutor.copy ? borrowedExecutor.copy() : borrowedExecutor;
   executorModule.destroy();
-  pyodide.runPythonAsync = async code => {
-    const pending = execute(String(code), pyodide.globals);
+  pyodide.runPythonAsync = async (code, notebook = false) => {
+    const pending = execute(String(code), pyodide.globals, notebook);
     try { return await pending; }
+    catch (error) {
+      // Only Python can distinguish an interrupt from a normal return
+      // and check for tasks that could still write to this namespace.
+      if (error instanceof Error && execute.interrupted === true) error.interrupted = true;
+      throw error;
+    }
     finally { pending?.destroy?.(); }
   };
   self._ctm_set_input_prompt = text => { if (text) pluginAPI.setPrompt(text); };
@@ -519,7 +569,35 @@ const verified = new Map();   // URL -> Uint8Array, until installed
 // download: it forces the file to be completed now and gets the bytes, so
 // nothing is downloaded twice.
 const plan = new Map();
+// Grading workers share only immutable distribution files. A new port
+// per request lets replies arrive while init or loadPackage owns the queue.
 const networkFetch = globalThis.fetch;
+async function distributionModules() {
+  async function load(name) {
+    const file = await pageFile(config.indexURL + name);
+    const url = URL.createObjectURL(await file.blob());
+    try { return await import(url); }
+    catch (error) {
+      self.postMessage({type: "distributionInvalid", url: config.indexURL + name});
+      throw error;
+    }
+    finally { URL.revokeObjectURL(url); }
+  }
+  const [mod] = await Promise.all([load("pyodide.mjs"), load("pyodide.asm.js")]);
+  return mod;
+}
+async function pageFile(url) {
+  const channel = new MessageChannel();
+  try {
+    const reply = await new Promise((resolve, reject) => {
+      channel.port1.onmessage = event => resolve(event.data);
+      channel.port1.onmessageerror = reject;
+      self.postMessage({type: "distributionFile", url, port: channel.port2}, [channel.port2]);
+    });
+    if (reply.error) throw new Error(reply.error);
+    return new Response(reply.blob);
+  } finally { channel.port1.close(); }
+}
 async function shared(file) {
   file.forced = true;
   changed();
@@ -543,7 +621,13 @@ globalThis.fetch = function(input, init) {
     return Promise.resolve(new Response(bytes, { status: 200, headers: { "Content-Type": "application/octet-stream" } }));
   }
   const file = plan.get(url);
-  if (file) return shared(file).then(response => response || networkFetch(input, init));
+  if (file) return shared(file).then(response => response ||
+    (config.shareFiles ? pageFile(url) : networkFetch(input, init)));
+  if (config && config.shareFiles && url.startsWith(config.indexURL) &&
+      (!input.method || input.method === "GET") && (!init || !init.method || init.method === "GET") &&
+      /^(pyodide[.]asm[.]wasm|python_stdlib[.]zip|pyodide-lock[.]json|[a-zA-Z0-9_.+-]+[.](whl|zip|tar))$/.test(url.slice(config.indexURL.length))) {
+    return pageFile(url);
+  }
   return networkFetch(input, init);
 };
 // Verified bytes can be kept for the next page (secure contexts).
@@ -700,6 +784,14 @@ async function step(file) {
     file.started = true;
     const kept = await cachedWheel(file.url);
     if (kept && await holdVerified(file.url, kept, file.sha256)) { file.done = true; return; }
+    if (config.shareFiles) {
+      const bytes = new Uint8Array(await (await pageFile(file.url)).arrayBuffer());
+      // The page used fetch integrity even on plain HTTP.
+      verified.set(file.url, bytes);
+      if (keepsWheels()) await keepWheel(file.url, bytes);
+      file.done = true;
+      return;
+    }
     // HEAD negotiates the same representation without asking a decoder to
     // consume an incomplete gzip/Brotli stream. Unsupported HEAD falls back
     // to whole-file prefetch, which retains the same lock-file verification.
@@ -897,6 +989,19 @@ function assertMessageBudget(value) {
   }
 }
 
+// A required package can fail without Pyodide rejecting its promise.
+// Never run a submission or its tests after a failed install. Import scans
+// can also raise a Python syntax error, which is not a download failure.
+async function loadRequired(msg) {
+  const errors = [];
+  const options = {checkIntegrity: true, errorCallback: text => errors.push(String(text))};
+  if (msg.type === "loadPackage") await pyodide.loadPackage(msg.name, options);
+  else await pyodide.loadPackagesFromImports(msg.code, options);
+  if (errors.length) {
+    throw Object.assign(new Error(errors.join("\n")), {code: "python-runtime-unavailable"});
+  }
+}
+
 async function handleMessage(msg) {
   try {
     let value = true;
@@ -921,10 +1026,8 @@ async function handleMessage(msg) {
         value = await runPythonRaw(msg.code);
         break;
       case "loadPackagesFromImports":
-        await pyodide.loadPackagesFromImports(msg.code);
-        break;
       case "loadPackage":
-        await pyodide.loadPackage(msg.name);
+        await loadRequired(msg);
         break;
       case "setGlobal":
         pyodide.globals.set(msg.name, pyodide.toPy(msg.value));
@@ -937,8 +1040,10 @@ async function handleMessage(msg) {
     self.postMessage({ type: "result", id: msg.id, value: value });
   } catch (err) {
     const message = String((err && err.message) || err).slice(0, 16384);
+    const unavailable = msg.type === 'init' || msg.type === 'loadPackage' || err?.code === 'python-runtime-unavailable';
     self.postMessage({ type: "error", id: msg.id, message,
-      ...(message.includes('ctm-input-unavailable:') ? {code: 'input-unavailable'} : {}) });
+      ...(unavailable ? {code: 'python-runtime-unavailable'} :
+          message.includes('ctm-input-unavailable:') ? {code: 'input-unavailable'} : {}) });
   }
 }
 
@@ -951,6 +1056,18 @@ self.onmessage = function(event) {
   const msg = event.data;
   if (msg.type === "setInterrupt" || msg.type === "setInputBuffers") {
     return handleMessage(msg);
+  }
+  if (msg.type === 'cancelAwait') {
+    // A suspended coroutine cannot see SIGINT until Python resumes.
+    // Withdraw that signal before entering Python to cancel its await.
+    // A CPU-bound run handles SIGINT first and leaves nothing to do here.
+    if (msg.operationID === operationID && signalBuffer &&
+        Atomics.compareExchange(signalBuffer, 0, 2, 0) === 2) {
+      try {
+        pyodide.runPython("getattr(__import__('_ctm_executor').run, 'active', None) and __import__('_ctm_executor').run.active.cancel()");
+      } catch (_) { /* The page still has its bounded restart deadline. */ }
+    }
+    return;
   }
   if (msg.type === 'streamAck') {
     if (msg.operationID === operationID) { streamOutstanding = false; flushOutput(); }
@@ -982,6 +1099,53 @@ self.onmessage = function(event) {
   // ---------------------------------------------------------------------------
   // Main thread: start the worker + provide the RPC proxy
   // ---------------------------------------------------------------------------
+
+  // A page owns the downloads, never an interpreter's memory. Blob is
+  // immutable and structured cloning it does not transfer ownership.
+  const files = new Map();
+  const workingFiles = new WeakSet();
+  const retryFiles = new Set();
+  function distributionFile(base, url) {
+    if (typeof url !== "string" || !url.startsWith(base)) return Promise.reject(new Error("Unknown Python file"));
+    if (files.has(url)) return files.get(url);
+    const pending = (async () => {
+      const name = url.slice(base.length);
+      if (!/^(pyodide[.]mjs|pyodide[.]asm[.]js|pyodide[.]asm[.]wasm|python_stdlib[.]zip|pyodide-lock[.]json|[a-zA-Z0-9_.+-]+[.](whl|zip|tar))$/.test(name)) {
+        throw new Error("Unknown Python file");
+      }
+      let integrity;
+      if (name !== "python_stdlib.zip" && /[.](whl|zip|tar)$/.test(name)) {
+        const lock = await distributionFile(base, base + "pyodide-lock.json");
+        const entry = Object.values(JSON.parse(await lock.text()).packages).find(item => item.file_name === name);
+        if (!entry || !/^[0-9a-f]{64}$/i.test(entry.sha256)) throw new Error("Unknown Python package");
+        integrity = "sha256-" + btoa(String.fromCharCode(...entry.sha256.match(/../g).map(pair => parseInt(pair, 16))));
+      }
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 180000);
+      try {
+        const response = await root.fetch(url, {integrity, signal: controller.signal,
+          ...(retryFiles.delete(url) ? {cache: "reload"} : {})});
+        if (response.status !== 200) throw new Error("HTTP " + response.status + " for " + name);
+        const blob = await response.blob();
+        if (!blob.size) throw new Error("Empty Python file: " + name);
+        if (name === "pyodide.asm.wasm" || name === "python_stdlib.zip") {
+          const signature = name === "pyodide.asm.wasm" ? [0,97,115,109] : [80,75,3,4];
+          const header = new Uint8Array(await blob.slice(0,4).arrayBuffer());
+          if (!signature.every((byte,i) => header[i] === byte)) throw new Error("Invalid Python file: " + name);
+        }
+        if (name === "pyodide-lock.json" && !JSON.parse(await blob.text()).packages) throw new Error("Invalid Python lock");
+        if (name.endsWith(".js") || name.endsWith(".mjs")) {
+          if (!/^(application|text)\/(java|ecma)script/i.test(blob.type)) throw new Error("Invalid Python module");
+        }
+        return blob;
+      } finally { clearTimeout(timer); }
+    })();
+    files.set(url, pending);
+    pending.catch(() => {
+      if (files.get(url) === pending) { files.delete(url); retryFiles.add(url); }
+    });
+    return pending;
+  }
 
   // options (all optional but indexURL):
   //   indexURL      Pyodide's base URL (ctm.runtime.indexURL() or a project's base-url)
@@ -1020,7 +1184,13 @@ self.onmessage = function(event) {
     if (root.CTM_ASSETS && root.CTM_ASSETS.mode === "local") {
       options = {...options, indexURL: root.CTMAssets.url("pyodide"), assetsMode: "local"};
     }
-    const started = bootPyodideWorker(options);
+    // A notebook beside exercises joins the same download, while
+    // a standalone notebook keeps its usual loading strategy.
+    const grader = options.page === false && options.publish === false;
+    const mixed = options.page && options.pluginURLs?.length &&
+      root.document?.querySelector?.(".py-exercise-cell, .math-exercise-cell, .ctm-stack");
+    const shareFiles = !!(grader || mixed) && typeof root.fetch === "function" && !options.workerURL;
+    const started = bootPyodideWorker({...options, shareFiles});
     if (options.publish) publish(started);
     return started;
   }
@@ -1059,7 +1229,7 @@ self.onmessage = function(event) {
   // What the page's list adds to `background`. With pagePackages = "<group>"
   // (a component that has Run buttons), the packages that component's own code
   // needs (the list's groups) are `optional`: stage 2, which its Run waits for.
-  // All the others are `late`: loaded after stage 2, in the background, which no
+  // Other groups except private exercise imports are `late`: loaded after stage 2, in the background, which no
   // ready signal waits for; a Check or Run that needs one shares its download.
   // Without a group (pagePackages true: the components that only have Checks,
   // on a page without a component that names one) the whole list is stage 2,
@@ -1071,7 +1241,19 @@ self.onmessage = function(event) {
     if (typeof mode !== 'string') return all.length ? {...background, optional: [...(background.optional || []), ...all]} : background;
     const own = new Set(data.groups && typeof data.groups === 'object' ? namesIn(data.groups[mode]).map(canonicalName) : []);
     const optional = all.filter(name => own.has(canonicalName(name)));
-    const late = all.filter(name => !own.has(canonicalName(name)));
+    // Graded exercises install their own imports. Avoid starting a
+    // large download in the notebook for a later exercise alone.
+    const privateNames = new Set(), otherNames = new Set();
+    if (mode === "pyodide-interaktiv") {
+      for (const [group, packages] of Object.entries(data.groups || {})) {
+        const target = /^(py|math)-exercise-/.test(group) ? privateNames : otherNames;
+        for (const name of namesIn(packages)) target.add(canonicalName(name));
+      }
+    }
+    const late = all.filter(name => {
+      const key = canonicalName(name);
+      return !own.has(key) && (!privateNames.has(key) || otherNames.has(key));
+    });
     return {...background, ...(optional.length ? {optional: [...(background.optional || []), ...optional]} : {}), ...(late.length ? {late} : {})};
   }
 
@@ -1090,7 +1272,10 @@ self.onmessage = function(event) {
     }
 
     const staticURL = options.workerURL || (ownScriptURL && new URL('pyodide-worker-core.js', ownScriptURL).href);
-    const blobUrl = (!staticURL || options.plugin) ? URL.createObjectURL(
+    // The embedded source is byte-identical to the static worker.
+    // Reuse it for checks even on a server with no HTTP caching.
+    const embedded = options.shareFiles && !options.page;
+    const blobUrl = (!staticURL || options.plugin || embedded) ? URL.createObjectURL(
       new Blob([WORKER_SOURCE + (options.plugin ? "\n" + options.plugin + "\n" : "")], { type: "text/javascript" })
     ) : null;
     let blobReleased = false;
@@ -1103,16 +1288,31 @@ self.onmessage = function(event) {
     // tells a worker that WebKit has not stopped to stop itself.
     const stopURL = URL.createObjectURL(new Blob([""]));
     let worker;
-    try { worker = new Worker(blobUrl || staticURL, { type: "module" }); }
+    try { worker = new Worker(blobUrl || staticURL, embedded ? { type: "module", name: "ctm-grading" } : { type: "module" }); }
     catch (error) { releaseBlob(); URL.revokeObjectURL(stopURL); return Promise.reject(error); }
 
     // After restart(): the restart's error. The worker is gone, so calls on
     // this proxy reject at once instead of waiting for an answer that never
     // comes.
     let gone = null, replacement = null;
+    // A complete HTTP 200 can still contain a broken module or interpreter.
+    // Retire only the files this boot used, never a successful boot's files
+    // or the replacement files fetched while a slower worker was failing.
+    let bootFiles = options.shareFiles ? new Map() : null;
+    function discardBootFiles(badURL) {
+      if (!bootFiles) return;
+      for (const [url, pending] of bootFiles) {
+        if (badURL && url !== badURL) continue;
+        if (files.get(url) !== pending || workingFiles.has(pending)) continue;
+        files.delete(url);
+        retryFiles.add(url);
+      }
+      bootFiles = null;
+    }
     function failWorker(error) {
       if (gone) return;
       gone = error;
+      discardBootFiles();
       URL.revokeObjectURL(stopURL);
       worker.terminate();
       for (const entry of pending.values()) entry.reject(error);
@@ -1148,6 +1348,25 @@ self.onmessage = function(event) {
     worker.onmessage = (event) => {
       if (gone) return;
       const msg = event.data;
+      if (msg.type === 'distributionReady' && bootFiles) {
+        for (const pending of bootFiles.values()) workingFiles.add(pending);
+        bootFiles = null;
+        return;
+      }
+      if (msg.type === 'distributionInvalid') { discardBootFiles(msg.url); return; }
+      if (msg.type === 'distributionFile' && options.shareFiles) {
+        const pending = distributionFile(options.indexURL, msg.url);
+        bootFiles?.set(msg.url, pending);
+        pending.then(
+          blob => msg.port.postMessage({blob}),
+          error => {
+            // The failed download evicts itself. Keep its healthy siblings.
+            bootFiles = null;
+            msg.port.postMessage({error: String(error)});
+          }
+        ).finally(() => msg.port.close());
+        return;
+      }
       if (msg.type === 'streamBatch') {
         if (owner && !owner.cancelled && msg.operationID === owner.id) {
           for (const entry of msg.entries) owner.handlers.onStream?.(entry.message, entry.type);
@@ -1245,6 +1464,9 @@ self.onmessage = function(event) {
           return;
         }
         if (this.interruptBuffer) this.interruptBuffer[0] = 2;   // SIGINT
+        if (owner?.cancelled && this.interruptBuffer) {
+          worker.postMessage({type: 'cancelAwait', operationID: owner.id});
+        }
         this.abortInput();
       },
       clearInterrupt() {
@@ -1340,6 +1562,7 @@ self.onmessage = function(event) {
         await rpc("init", {
           config: {
             indexURL: options.indexURL,
+            shareFiles: options.shareFiles,
             assetsMode: options.assetsMode,
             env: options.env || {},
             packages: options.packages || [],
@@ -1404,6 +1627,7 @@ self.onmessage = function(event) {
         stopButton = document.createElement('button'); stopButton.type = 'button'; stopButton.hidden = true;
         stopButton.textContent = text.stop || 'Stop';
         stopButton.onclick = () => {
+          if (options.stopActive?.()) return;
           status(text.pythonRestarting || 'Stopping Python…');
           Promise.resolve(root.MathExerciseRuntime.stop(text.stopped || 'Stopped.')).catch(() => status(text.pythonFailed || 'Python failed.'));
         };
@@ -1446,7 +1670,7 @@ self.onmessage = function(event) {
       if (event.detail?.proxy !== pageProxy) return;
       const state = event.detail.state;
       const message = state === 'restarting' ? text.pythonRestarting : state === 'stopped' ? text.stopped : text.pythonStopping;
-      if (message) { status(message); options.onStatus?.(message); }
+      if (message) { status(message); options.onStatus?.(message, {stopState: state}); }
     });
     function follow(started, restarted) {
       // A replacement that fails before Ready has no usable proxy. Never

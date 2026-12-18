@@ -311,7 +311,10 @@
   // The key goes in x-api-key: API keys sent as Authorization: Bearer were not
   // accepted from a browser in testing (api.anthropic.com asked for x-api-key).
   function claudeOptions(apiKey, baseURL, fetch) {
-    return { apiKey: null, defaultHeaders: { 'X-Api-Key': apiKey }, baseURL, dangerouslyAllowBrowser: true, maxRetries: 0, ...(fetch ? { fetch } : {}) };
+    // With a browser-managed key the supplied fetch adds authentication
+    // at dispatch. The SDK accepts an explicitly omitted Authorization header.
+    const defaultHeaders = apiKey === null ? { Authorization: null } : { 'X-Api-Key': apiKey };
+    return { apiKey: null, defaultHeaders, baseURL, dangerouslyAllowBrowser: true, maxRetries: 0, ...(fetch ? { fetch } : {}) };
   }
   function claudePart(part) {
     if (part.type !== 'image_url') return part;
@@ -323,14 +326,14 @@
     return { system: messages.filter(m => m.role === 'system').map(m => text(m.content)).join('\n\n'),
       messages: messages.filter(m => m.role !== 'system').map(m => ({ role: m.role, content: Array.isArray(m.content) ? m.content.map(claudePart) : m.content })) };
   }
-  // Bounds of a reply (P01): maxText characters of answer text (streamed or
+  // Bounds of a reply: maxText characters of answer text (streamed or
   // not; a 16384-token answer is about 65,000) and maxLine characters of one
   // server-sent event line. A stream also ends after idleMs without progress
   // (default: the request's time budget; keep-alive comments and malformed
   // events are no progress) and deadlineMs in all (default: twice the budget).
   const replyLimits = { maxText: 100000, maxLine: 1048576 };
   const memoryCapabilities = new Map();
-  const cacheKey = 'ai-feedback-capabilities-v1';
+  const defaultCacheKey = 'ai-feedback-capabilities-v1';
   function endpoint(config) {
     let url;
     try { url = new URL(config.baseUrl); } catch { throw new FeedbackError('CONFIGURATION', 'Choose an API base URL and model in Feedback settings.'); }
@@ -340,7 +343,7 @@
   }
   function createClient(config = {}, dependencies = {}) {
     const fetcher = dependencies.fetch || (typeof fetch === 'function' ? fetch.bind(globalThis) : null);
-    const storage = dependencies.storage;
+    const storage = dependencies.storage, cacheKey = dependencies.cacheKey || defaultCacheKey;
     // kind: '' for the optional thinking body, 'stream' for streamed generation.
     function capabilityKey(kind = '') { return String(config.baseUrl).replace(/\/+$/, '').toLowerCase() + '|' + config.model + (kind ? '|' + kind : ''); }
     function loadCapability(kind) {
@@ -402,7 +405,7 @@
           if (payload === '[DONE]') { ended = true; return; }
           let chunk;
           try { chunk = JSON.parse(payload); } catch { return; }
-          if (chunk.error) throw new FeedbackError('HTTP', 'API error: ' + JSON.stringify(chunk.error).slice(0, 300));
+          if (chunk.error) throw new FeedbackError('HTTP', 'The provider reported an error in the response stream.');
           const choice = chunk.choices?.[0], delta = choice?.delta || {};
           let progress = false;
           if (typeof delta.content === 'string' && delta.content) {
@@ -450,9 +453,9 @@
       async function claudeOnce(activeMessages) {
         const load = dependencies.anthropic || globalThis.AIFeedback?.loadAnthropic;
         if (!load) throw new FeedbackError('CONFIGURATION', 'The Claude client is not available on this page.');
-        if (!config.apiKey) throw new FeedbackError('CONFIGURATION', 'Enter your Anthropic API key in Feedback settings.');
+        if (!config.apiKey && !(config.hasApiKey && dependencies.fetch)) throw new FeedbackError('CONFIGURATION', 'Enter your Anthropic API key in Feedback settings.');
         const Anthropic = await load();
-        const client = new Anthropic(claudeOptions(config.apiKey, new URL(base).origin, dependencies.fetch));
+        const client = new Anthropic(claudeOptions(config.apiKey || null, new URL(base).origin, dependencies.fetch));
         const fallback = claudeFallback.test(config.model);
         let images = activeMessages.some(m => Array.isArray(m.content) && m.content.some(p => p.type === 'image_url'));
         let effort = loadCapability('effort') !== 'unsupported';
@@ -463,7 +466,7 @@
           if (fallback) Object.assign(params, { betas: ['server-side-fallback-2026-07-01'], fallbacks: 'default' });
           let message, over = false, stream;
           try {
-            // Same bounds as the chat/completions stream (P01/P02). The idle limit renews
+            // Same bounds as the chat/completions stream. The idle limit renews
             // on each stream event (the SDK drops `ping` before it emits one, so a
             // provider that sends only pings times out as idle), and the reply ends after
             // the deadline in all. The wait is raced against the abort, so a body that
@@ -497,11 +500,11 @@
             if (error instanceof FeedbackError) throw error;
             if (!controller.signal.aborted && !(error instanceof Anthropic.APIError) && /(?:stream|request) ended without/i.test(String(error?.message))) throw new FeedbackError('STREAM_INCOMPLETE', 'The provider’s reply broke off before it was complete.');
             // Aborts, timeouts and connection failures are reported by complete().
-            if (error instanceof Anthropic.APIError && error.status) throw new FeedbackError('HTTP', 'API ' + error.status + ': ' + String(error.message).slice(0, 300));
+            if (error instanceof Anthropic.APIError && error.status) throw new FeedbackError('HTTP', 'API ' + error.status);
             throw error;
           } finally { if (stream && !stream.ended) { try { stream.abort(); } catch {} } }
           if (effort) saveCapability('supported', 'effort');
-          if (message.stop_reason === 'refusal') throw new FeedbackError('REFUSAL', 'Claude declined this request' + (message.stop_details?.category ? ' (' + message.stop_details.category + ')' : '') + '. Rephrase the response or choose another model.');
+          if (message.stop_reason === 'refusal') throw new FeedbackError('REFUSAL', 'Claude declined this request. Rephrase the response or choose another model.');
           if (message.stop_reason === 'max_tokens') throw new FeedbackError('TRUNCATED', 'The provider cut the feedback short. Try a different model.');
           const text = message.content.filter(b => b.type === 'text').map(b => b.text).join('');
           if (text.length > limits.maxText) throw tooLong();
@@ -541,7 +544,7 @@
               if (tokenField === 'max_tokens' && /max_tokens/.test(error)) { tokenField = 'max_completion_tokens'; continue; }
               if (stream) { stream = false; if (/stream/i.test(error)) saveCapability('unsupported', 'stream'); continue; }
             }
-            throw new FeedbackError('HTTP', 'API ' + response.status + ': ' + error.slice(0, 300));
+            throw new FeedbackError('HTTP', 'API ' + response.status);
           }
           if (optional) saveCapability('supported');
           const data = stream && /text\/event-stream/.test(response.headers?.get?.('content-type') || '') ? await readStream(response, sent) : await response.json();
@@ -578,12 +581,12 @@
         // The elapsed time tells a refused request (0 s) from a proxy that cut a
         // long one (often 60 or 100 s); the browser hides the reason itself.
         const seconds = Math.round((Date.now() - started) / 1000);
-        throw new FeedbackError('NETWORK', 'Could not contact the provider (after ' + seconds + ' s: ' + String(error?.message || error).slice(0, 120) + '). Check the connection and browser access (CORS).', { cause: error });
+        throw new FeedbackError('NETWORK', 'Could not contact the provider (after ' + seconds + ' s: Failed to fetch). Check the connection and browser access (CORS).');
       } finally { clearTimeout(timer); clearTimeout(deadline); options.signal?.removeEventListener('abort', abort); }
     }
     return { request: (input, options = {}) => {
       const language = input.feedback?.language;
-      const validate = input.profile === 'mathematics' && ['en', 'de', 'nb'].includes(language)
+      const validate = input.profile === 'mathematics' && ['en', 'de', 'nb', 'nn'].includes(language)
         ? text => ((String(text).match(/[\u0400-\u052f\u0590-\u05ff\u0600-\u06ff\u0750-\u077f\u0900-\u097f\u0e00-\u0e7f\u3040-\u30ff\u4e00-\u9fff\uac00-\ud7af]/g) || []).length >= 3
           ? 'Return the requested feedback entirely in ' + language + '.' : '') : undefined;
       return complete(buildMessages(input), {validate, ...options});
