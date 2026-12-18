@@ -31,6 +31,10 @@ jobs:
         run: python scripts/setup.py
       - name: Render website
         run: quarto render
+      - name: Check that feedback receives the referenced questions
+        run: |
+          npm ci --prefix tests --ignore-scripts --no-audit --no-fund
+          node tests/feedback-contexts.cjs
       - name: Save rendered website
         uses: actions/upload-artifact@v7
         with:

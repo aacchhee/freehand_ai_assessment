@@ -53,6 +53,12 @@ quarto preview
 commit in `quarto-extensions.yml`. Run it again after changing that commit. For
 a static build, run `quarto render`; the site is written to `_site/`.
 
+After updating the package, check the rendered feedback activities with
+Node.js 20 or later and Chrome. Run `npm ci --prefix tests --ignore-scripts`
+and `node tests/feedback-contexts.cjs` after rendering. Set `CHROME_BIN` to
+the browser executable if it is installed outside `/usr/bin/google-chrome`.
+The check runs locally without an API key or a model connection.
+
 To use the AI feedback, open the gear ⚙ next to a Feedback button and enter an
 OpenAI-compatible API address, your own API key and a model that can read
 images. Claude works directly too: choose "Claude (Anthropic)" with ▾ in the
